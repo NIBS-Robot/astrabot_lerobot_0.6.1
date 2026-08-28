@@ -1,0 +1,13 @@
+python src/lerobot/async_inference/robot_client.py \
+    --robot.type=astrabot \
+    --task="pick the blue 24-well plate from the table and place it into the brown box" \
+    --server_address=192.168.123.246:8080 \
+    --policy_type=smolvla \
+    --pretrained_name_or_path=/home/nibs/lerobot_ws/lerobot-0.3.3/checkpoints/150000_0826_1652/150000/pretrained_model \
+    --verify_robot_cameras=False \
+    --policy_device=cuda \
+    --actions_per_chunk=25 \
+    --chunk_size_threshold=0.5 \
+    --aggregate_fn_name=weighted_average \
+    --debug_visualize_queue_size=True \
+    --fps 15

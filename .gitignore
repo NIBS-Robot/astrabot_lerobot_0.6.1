@@ -1,0 +1,63 @@
+checkpoints/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+PKG-INFO
+
+# --- 虚拟环境 ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- 测试 / 静态检查缓存 ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# --- 日志 ---
+logs/
+*.log
+
+# --- LeRobot 训练 / 数据输出 ---
+outputs/
+wandb/
+.cache/
+
+# --- 本机环境配置 / 密钥 ---
+.env
+.env.*
+*.pem
+*.key
+!*.pub
+
+# --- C / C++ 构建产物 ---
+build/
+cmake-build-*/
+*.o
+*.obj
+*.so
+*.a
+*.dylib
+
+# --- VS Code 本机文件（保留 settings.json / c_cpp_properties.json 用于团队共享）---
+.vscode/browse.vc.db*
+.vscode/*.log
+
+# --- 其他 IDE / 系统 ---
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
