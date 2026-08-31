@@ -40,6 +40,7 @@ import torch
 
 from lerobot.lerobot_types import PolicyAction
 from lerobot.policies import get_policy_class, make_pre_post_processors
+from lerobot.policies.rtc import RTCConfig, supports_rtc_inference
 from lerobot.processor import PolicyProcessorPipeline
 from lerobot.transport import (
     services_pb2,  # type: ignore
@@ -59,6 +60,7 @@ from .helpers import (
     observations_similar,
     raw_observation_to_observation,
 )
+from .rtc import ServerRTCState
 
 
 class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
@@ -87,6 +89,10 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         self.policy = None
         self.preprocessor: PolicyProcessorPipeline[dict[str, Any], dict[str, Any]] | None = None
         self.postprocessor: PolicyProcessorPipeline[PolicyAction, PolicyAction] | None = None
+        # Real-Time Chunking (RTC) state, set by SendPolicyInstructions when the client
+        # requests RTC and the loaded policy supports it. None means plain chunk prediction.
+        self.use_rtc = False
+        self.rtc_state: ServerRTCState | None = None
 
     @property
     def running(self):
@@ -101,6 +107,9 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         # only running inference on the latest observation received by the server
         self.shutdown_event.set()
         self.observation_queue = Queue(maxsize=1)
+        # RTC state is rebuilt in SendPolicyInstructions for the new session
+        self.use_rtc = False
+        self.rtc_state = None
 
         with self._predicted_timesteps_lock:
             self._predicted_timesteps = set()
@@ -167,6 +176,38 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         end = time.perf_counter()
 
         self.logger.info(f"Time taken to put policy on {self.device}: {end - start:.4f} seconds")
+
+        # Real-Time Chunking (RTC) setup. Mirrors the local rollout wiring
+        # (`lerobot.rollout.context`): assign `config.rtc_config` and (re)initialize the
+        # policy's RTC processor before the first inference.
+        self.use_rtc = False
+        self.rtc_state = None
+        if bool(getattr(policy_specs, "use_rtc", False)):
+            if supports_rtc_inference(self.policy):
+                rtc_config = policy_specs.rtc_config or RTCConfig()
+                self.policy.config.rtc_config = rtc_config
+                if hasattr(self.policy, "init_rtc_processor"):
+                    self.policy.init_rtc_processor()
+
+                self.rtc_state = ServerRTCState(
+                    rtc_config=rtc_config,
+                    preprocessor=self.preprocessor,
+                    policy_device=self.device,
+                    environment_dt=self.config.environment_dt,
+                )
+                self.use_rtc = True
+                self.logger.info(
+                    f"RTC enabled | execution_horizon: {rtc_config.execution_horizon} | "
+                    f"prefix_attention_schedule: {rtc_config.prefix_attention_schedule} | "
+                    f"relative_actions: {self.rtc_state.relative_actions_enabled}"
+                )
+            else:
+                self.logger.warning(
+                    f"Policy '{self.policy_type}' does not support RTC (its `predict_action_chunk` "
+                    "does not accept `inference_delay`/`prev_chunk_left_over`, or `supports_rtc()` "
+                    "is False). Falling back to plain chunk prediction; the client will keep "
+                    "streaming observations every tick."
+                )
 
         return services_pb2.Empty()
 
@@ -251,9 +292,13 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
                 f"Total time: {inference_time + serialize_time:.2f}s"
             )
 
-            time.sleep(
-                max(0, self.config.inference_latency - max(0, time.perf_counter() - getactions_starts))
-            )  # sleep controls inference latency
+            if self.rtc_state is None:
+                # Artificial latency stretch is only meaningful when NOT using RTC: with RTC the
+                # measured (honest) latency drives the inference-delay guidance, and re-planning
+                # should happen as soon as a fresh observation arrives.
+                time.sleep(
+                    max(0, self.config.inference_latency - max(0, time.perf_counter() - getactions_starts))
+                )  # sleep controls inference latency
 
             return actions
 
@@ -273,6 +318,12 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         if obs.get_timestep() in predicted_timesteps:
             self.logger.debug(f"Skipping observation #{obs.get_timestep()} - Timestep predicted already!")
             return False
+
+        elif self.rtc_state is not None:
+            # RTC mode: the client streams observations every control tick and the robot barely
+            # moves between ticks, so the joint-space similarity check would filter out almost
+            # every observation and starve re-planning. The timestep dedup above is enough.
+            return True
 
         elif observations_similar(obs, previous_obs, lerobot_features=self.lerobot_features):
             self.logger.debug(
@@ -319,9 +370,16 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
             for i, action in enumerate(action_chunk)
         ]
 
-    def _get_action_chunk(self, observation: dict[str, torch.Tensor]) -> torch.Tensor:
+    def _get_action_chunk(
+        self,
+        observation: dict[str, torch.Tensor],
+        rtc_kwargs: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
         """Get an action chunk from the policy. The chunk contains only"""
-        chunk = self.policy.predict_action_chunk(observation)
+        if rtc_kwargs is not None:
+            chunk = self.policy.predict_action_chunk(observation, **rtc_kwargs)
+        else:
+            chunk = self.policy.predict_action_chunk(observation)
         if chunk.ndim != 3:
             chunk = chunk.unsqueeze(0)  # adding batch dimension, now shape is (B, chunk_size, action_dim)
 
@@ -354,11 +412,30 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
 
         """3. Get action chunk"""
         start_inference = time.perf_counter()
-        action_tensor = self._get_action_chunk(observation)
+
+        # RTC: build the guidance kwargs (inference delay + prev-chunk leftover) *after* the
+        # observation went through the preprocessor, so relative-action steps have cached the
+        # current robot state for re-anchoring. `idx_before` is unused in async mode — the
+        # consumption index is synced from the client's reported timestep on every inference.
+        rtc_kwargs: dict[str, Any] | None = None
+        if self.rtc_state is not None:
+            inference_delay, prev_chunk_left_over, _ = self.rtc_state.prepare_inference_inputs(
+                observation_t.get_timestep()
+            )
+            rtc_kwargs = {
+                "inference_delay": inference_delay,
+                "prev_chunk_left_over": prev_chunk_left_over,
+            }
+
+        action_tensor = self._get_action_chunk(observation, rtc_kwargs)
         inference_time = time.perf_counter() - start_inference
         self.logger.info(
             f"Preprocessing and inference took {inference_time:.4f}s, action shape: {action_tensor.shape}"
+            + (f" | RTC inference_delay: {rtc_kwargs['inference_delay']}" if rtc_kwargs else "")
         )
+
+        # Chunk in policy action space, kept for the RTC queue (guidance needs the raw actions).
+        original_actions = action_tensor.squeeze(0).detach().cpu()
 
         """4. Apply postprocessor"""
         # Apply postprocessor (handles unnormalization and device movement)
@@ -381,11 +458,22 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
 
         action_tensor = action_tensor.detach().cpu()
 
+        postprocess_stops = time.perf_counter()
+
+        """4b. Commit RTC state"""
+        if self.rtc_state is not None:
+            self.rtc_state.commit_inference(
+                original_actions=original_actions,
+                processed_actions=action_tensor,
+                inference_latency=postprocess_stops - start_prepare,
+                # Client-facing timesteps: `timesteps[i] = i_0 + i`, matching `_time_action_chunk`
+                timesteps=[observation_t.get_timestep() + i for i in range(len(original_actions))],
+            )
+
         """5. Convert to TimedAction list"""
         action_chunk = self._time_action_chunk(
             observation_t.get_timestamp(), list(action_tensor), observation_t.get_timestep()
         )
-        postprocess_stops = time.perf_counter()
         postprocessing_time = postprocess_stops - start_postprocess
 
         self.logger.info(

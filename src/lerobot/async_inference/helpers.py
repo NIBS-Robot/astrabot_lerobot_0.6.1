@@ -16,6 +16,7 @@ import logging
 import logging.handlers
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from lerobot.policies import (  # noqa: F401
     SmolVLAConfig,
     VQBeTConfig,
 )
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.robots.robot import Robot
 from lerobot.utils.constants import OBS_IMAGES, OBS_STATE, OBS_STR
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
@@ -271,6 +273,61 @@ class RemotePolicyConfig:
     actions_per_chunk: int
     device: str = "cpu"
     rename_map: dict[str, str] = field(default_factory=dict)
+    # Real-Time Chunking (RTC): when True, the server re-plans every received observation with
+    # RTC prefix guidance (see `lerobot.policies.rtc`). `rtc_config` carries the RTC settings
+    # (execution_horizon, prefix_attention_schedule, ...) and must be provided when `use_rtc` is set.
+    use_rtc: bool = False
+    rtc_config: RTCConfig | None = None
+
+
+def aggregate_action_queues(
+    incoming_actions: list[TimedAction],
+    current_actions: list[TimedAction],
+    latest_action: int,
+    aggregate_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    replace_overlaps: bool = False,
+) -> list[TimedAction]:
+    """Merge an incoming action chunk with the currently queued actions.
+
+    Actions whose timestep is not newer than ``latest_action`` (already executed) are dropped.
+    Timesteps present in both chunks are combined with ``aggregate_fn`` — unless
+    ``replace_overlaps`` is True (RTC mode), in which case the freshly predicted (RTC-guided)
+    action wins. This mirrors the replacement semantics of ``lerobot.policies.rtc.ActionQueue``:
+    the server already blends old/new chunks through prefix guidance during denoising, so
+    averaging the overlap again would double-handle the transition.
+
+    Note that actions from ``current_actions`` that are not covered by ``incoming_actions``
+    are dropped: the incoming chunk defines the full future plan.
+    """
+    current_by_timestep = {action.get_timestep(): action.get_action() for action in current_actions}
+
+    merged: list[TimedAction] = []
+    for new_action in incoming_actions:
+        # New action is older than the latest executed action, skip it
+        if new_action.get_timestep() <= latest_action:
+            continue
+
+        current_action = current_by_timestep.get(new_action.get_timestep())
+        if current_action is None:
+            merged.append(new_action)
+        elif replace_overlaps:
+            merged.append(
+                TimedAction(
+                    timestamp=new_action.get_timestamp(),
+                    timestep=new_action.get_timestep(),
+                    action=new_action.get_action(),
+                )
+            )
+        else:
+            merged.append(
+                TimedAction(
+                    timestamp=new_action.get_timestamp(),
+                    timestep=new_action.get_timestep(),
+                    action=aggregate_fn(current_action, new_action.get_action()),
+                )
+            )
+
+    return merged
 
 
 def _compare_observation_states(obs1_state: torch.Tensor, obs2_state: torch.Tensor, atol: float) -> bool:

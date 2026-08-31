@@ -14,10 +14,12 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import warnings
 
 import torch
 
 from lerobot.robots.config import RobotConfig
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
 from .constants import (
     DEFAULT_FPS,
@@ -137,6 +139,18 @@ class RobotClientConfig:
     chunk_size_threshold: float = field(default=0.5, metadata={"help": "Threshold for chunk size control"})
     fps: int = field(default=DEFAULT_FPS, metadata={"help": "Frames per second"})
 
+    # Real-Time Chunking (RTC) configuration.
+    # When enabled, observations are streamed to the policy server every control tick and the server
+    # re-plans with RTC prefix guidance (see `lerobot.policies.rtc`). Requires a policy supporting RTC
+    # (pi0 / pi05 / smolvla / groot / evo1 / molmoact2); the server falls back to plain chunk prediction
+    # with a warning otherwise. NOTE: `chunk_size_threshold` and `aggregate_fn_name` are ignored in RTC
+    # mode (observations are sent every tick; overlapping actions are replaced, not averaged).
+    use_rtc: bool = field(default=False, metadata={"help": "Enable Real-Time Chunking on the policy server"})
+    rtc_config: RTCConfig = field(
+        default_factory=RTCConfig,
+        metadata={"help": "RTC settings (e.g. --rtc_config.execution_horizon, --rtc_config.enabled)"},
+    )
+
     # Aggregate function configuration (CLI-compatible)
     aggregate_fn_name: str = field(
         default="weighted_average",
@@ -179,6 +193,21 @@ class RobotClientConfig:
         if self.actions_per_chunk <= 0:
             raise ValueError(f"actions_per_chunk must be positive, got {self.actions_per_chunk}")
 
+        if self.use_rtc:
+            if not self.rtc_config.enabled:
+                warnings.warn(
+                    "use_rtc=True but rtc_config.enabled=False — the server will re-plan every tick "
+                    "without RTC prefix guidance.",
+                    stacklevel=2,
+                )
+            if self.rtc_config.execution_horizon > self.actions_per_chunk:
+                warnings.warn(
+                    f"rtc_config.execution_horizon ({self.rtc_config.execution_horizon}) is larger than "
+                    f"actions_per_chunk ({self.actions_per_chunk}). Overlapping-prefix weighting will be "
+                    "truncated to the received chunk length.",
+                    stacklevel=2,
+                )
+
         self.aggregate_fn = get_aggregate_function(self.aggregate_fn_name)
 
     @classmethod
@@ -200,4 +229,6 @@ class RobotClientConfig:
             "task": self.task,
             "debug_visualize_queue_size": self.debug_visualize_queue_size,
             "aggregate_fn_name": self.aggregate_fn_name,
+            "use_rtc": self.use_rtc,
+            "rtc_config": self.rtc_config,
         }

@@ -31,6 +31,23 @@ python src/lerobot/async_inference/robot_client.py \
     --aggregate_fn_name=weighted_average \
     --debug_visualize_queue_size=True
 ```
+
+With Real-Time Chunking (RTC) enabled — observations are streamed every tick and the server
+re-plans with RTC prefix guidance (requires an RTC-capable policy, e.g. pi0/pi05/smolvla):
+```shell
+python src/lerobot/async_inference/robot_client.py \
+    --robot.type=so100_follower \
+    --robot.port=/dev/tty.usbmodem58760431541 \
+    --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 1920, height: 1080, fps: 30}}" \
+    --task="dummy" \
+    --server_address=127.0.0.1:8080 \
+    --policy_type=smolvla \
+    --pretrained_name_or_path=user/model \
+    --policy_device=cuda \
+    --actions_per_chunk=25 \
+    --use_rtc=True \
+    --rtc_config.execution_horizon=10
+```
 """
 
 import logging
@@ -74,6 +91,7 @@ from .helpers import (
     RemotePolicyConfig,
     TimedAction,
     TimedObservation,
+    aggregate_action_queues,
     get_logger,
     map_robot_keys_to_lerobot_features,
     visualize_action_queue_size,
@@ -106,6 +124,8 @@ class RobotClient:
             lerobot_features,
             config.actions_per_chunk,
             config.policy_device,
+            use_rtc=config.use_rtc,
+            rtc_config=config.rtc_config if config.use_rtc else None,
         )
         self.channel = grpc.insecure_channel(
             self.server_address, grpc_channel_options(initial_backoff=f"{config.environment_dt:.4f}s")
@@ -157,7 +177,8 @@ class RobotClient:
             self.logger.debug(
                 f"Policy type: {self.policy_config.policy_type} | "
                 f"Pretrained name or path: {self.policy_config.pretrained_name_or_path} | "
-                f"Device: {self.policy_config.device}"
+                f"Device: {self.policy_config.device} | "
+                f"RTC: {'enabled' if self.policy_config.use_rtc else 'disabled'}"
             )
 
             self.stub.SendPolicyInstructions(policy_setup)
@@ -232,36 +253,27 @@ class RobotClient:
             def aggregate_fn(x1, x2):
                 return x2
 
-        future_action_queue = Queue()
         with self.action_queue_lock:
-            internal_queue = self.action_queue.queue
+            # Snapshot the queued actions: the queue is swapped wholesale below, and the deque
+            # may be mutated concurrently by `control_loop_action`.
+            current_actions = list(self.action_queue.queue)
+        with self.latest_action_lock:
+            latest_action = self.latest_action
 
-        current_action_queue = {action.get_timestep(): action.get_action() for action in internal_queue}
+        # In RTC mode, overlapping timesteps take the freshly predicted action: the server already
+        # blends old/new chunks through RTC prefix guidance, so averaging the overlap again would
+        # double-handle the transition (mirrors `lerobot.policies.rtc.ActionQueue` replacement).
+        merged_actions = aggregate_action_queues(
+            incoming_actions=incoming_actions,
+            current_actions=current_actions,
+            latest_action=latest_action,
+            aggregate_fn=aggregate_fn,
+            replace_overlaps=self.config.use_rtc,
+        )
 
-        for new_action in incoming_actions:
-            with self.latest_action_lock:
-                latest_action = self.latest_action
-
-            # New action is older than the latest action in the queue, skip it
-            if new_action.get_timestep() <= latest_action:
-                continue
-
-            # If the new action's timestep is not in the current action queue, add it directly
-            elif new_action.get_timestep() not in current_action_queue:
-                future_action_queue.put(new_action)
-                continue
-
-            # If the new action's timestep is in the current action queue, aggregate it
-            # TODO: There is probably a way to do this with broadcasting of the two action tensors
-            future_action_queue.put(
-                TimedAction(
-                    timestamp=new_action.get_timestamp(),
-                    timestep=new_action.get_timestep(),
-                    action=aggregate_fn(
-                        current_action_queue[new_action.get_timestep()], new_action.get_action()
-                    ),
-                )
-            )
+        future_action_queue = Queue()
+        for action in merged_actions:
+            future_action_queue.put(action)
 
         with self.action_queue_lock:
             self.action_queue = future_action_queue
@@ -402,6 +414,12 @@ class RobotClient:
 
     def _ready_to_send_observation(self):
         """Flags when the client is ready to send an observation"""
+        # RTC mode: stream observations every control tick so the server can re-plan with fresh
+        # state (mirrors the local RTCInferenceEngine cadence). The server keeps only the latest
+        # observation and dedupes by timestep, so frequent sends are safe; RTC prefix guidance
+        # absorbs the latency of each re-plan.
+        if self.config.use_rtc:
+            return True
         with self.action_queue_lock:
             return self.action_queue.qsize() / self.action_chunk_size <= self._chunk_size_threshold
 

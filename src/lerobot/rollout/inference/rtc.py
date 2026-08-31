@@ -22,7 +22,6 @@ way via ``notify_observation``.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import math
 import time
@@ -33,8 +32,14 @@ from typing import Any
 import torch
 
 from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.policies.rtc import ActionQueue, LatencyTracker, reanchor_relative_rtc_prefix
+from lerobot.policies.rtc import (
+    ActionQueue,
+    LatencyTracker,
+    reanchor_relative_rtc_prefix,
+    supports_rtc_inference,
+)
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
+from lerobot.policies.rtc.utils import normalize_prev_actions_length as _normalize_prev_actions_length
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.processor import (
     NormalizerProcessorStep,
@@ -61,37 +66,9 @@ _RTC_JOIN_TIMEOUT_S: float = 3.0
 # ---------------------------------------------------------------------------
 # RTC helpers
 # ---------------------------------------------------------------------------
-
-
-def supports_rtc_inference(policy: PreTrainedPolicy) -> bool:
-    """Whether a policy declares RTC support and accepts the RTC call shape."""
-    supports_rtc = getattr(policy, "supports_rtc", None)
-    if not callable(supports_rtc) or not supports_rtc():
-        return False
-
-    try:
-        inspect.signature(policy.predict_action_chunk).bind(
-            object(),
-            inference_delay=0,
-            prev_chunk_left_over=None,
-        )
-    except (TypeError, ValueError):
-        return False
-    return True
-
-
-def _normalize_prev_actions_length(prev_actions: torch.Tensor, target_steps: int) -> torch.Tensor:
-    """Pad or truncate RTC prefix actions to a fixed length for stable compiled inference."""
-    if prev_actions.ndim != 2:
-        raise ValueError(f"Expected 2D [T, A] tensor, got shape={tuple(prev_actions.shape)}")
-    steps, action_dim = prev_actions.shape
-    if steps == target_steps:
-        return prev_actions
-    if steps > target_steps:
-        return prev_actions[:target_steps]
-    padded = torch.zeros((target_steps, action_dim), dtype=prev_actions.dtype, device=prev_actions.device)
-    padded[:steps] = prev_actions
-    return padded
+# ``supports_rtc_inference`` and ``normalize_prev_actions_length`` (imported
+# above under its historical private name) now live in ``lerobot.policies.rtc.utils``
+# so they can be shared with the async (client-server) inference backend.
 
 
 # ---------------------------------------------------------------------------

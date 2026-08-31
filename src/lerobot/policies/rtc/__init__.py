@@ -20,6 +20,7 @@ from .configuration_rtc import RTCConfig
 from .latency_tracker import LatencyTracker
 from .modeling_rtc import RTCProcessor
 from .relative import reanchor_relative_rtc_prefix
+from .utils import normalize_prev_actions_length, supports_rtc_inference
 
 __all__ = [
     "ActionInterpolator",
@@ -27,5 +28,7 @@ __all__ = [
     "LatencyTracker",
     "RTCConfig",
     "RTCProcessor",
+    "normalize_prev_actions_length",
     "reanchor_relative_rtc_prefix",
+    "supports_rtc_inference",
 ]
