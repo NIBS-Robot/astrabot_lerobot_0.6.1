@@ -64,8 +64,11 @@ import draccus
 import grpc
 import torch
 
+from lerobot.robots.astrabot import Astrabot
+from lerobot.robots.astrabot import AstrabotConfig
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
+from lerobot.cameras.zed import ZEDCameraConfig
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,

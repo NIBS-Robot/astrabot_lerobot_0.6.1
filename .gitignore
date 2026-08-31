@@ -52,7 +52,7 @@ cmake-build-*/
 *.dylib
 
 # --- VS Code 本机文件（保留 settings.json / c_cpp_properties.json 用于团队共享）---
-.vscode/browse.vc.db*
+.vscode/browse.vc*
 .vscode/*.log
 
 # --- 其他 IDE / 系统 ---

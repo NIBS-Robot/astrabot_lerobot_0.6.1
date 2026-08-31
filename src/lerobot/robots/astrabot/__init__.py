@@ -16,3 +16,5 @@
 
 from .astrabot import Astrabot
 from .config_astrabot import AstrabotConfig
+
+__all__ = ["Astrabot", "AstrabotConfig"]
