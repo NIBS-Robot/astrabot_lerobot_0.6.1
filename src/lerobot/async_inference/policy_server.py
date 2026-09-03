@@ -206,7 +206,7 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
                     f"Policy '{self.policy_type}' does not support RTC (its `predict_action_chunk` "
                     "does not accept `inference_delay`/`prev_chunk_left_over`, or `supports_rtc()` "
                     "is False). Falling back to plain chunk prediction; the client will keep "
-                    "streaming observations every tick."
+                    "sending observations at its regular cadence."
                 )
 
         return services_pb2.Empty()
@@ -320,9 +320,9 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
             return False
 
         elif self.rtc_state is not None:
-            # RTC mode: the client streams observations every control tick and the robot barely
-            # moves between ticks, so the joint-space similarity check would filter out almost
-            # every observation and starve re-planning. The timestep dedup above is enough.
+            # RTC mode: re-plan for every observation that arrives, regardless of cadence. The
+            # joint-space similarity check could reject legitimate re-plans (e.g. a stationary
+            # robot re-sending a near-identical state); the timestep dedup above is enough.
             return True
 
         elif observations_similar(obs, previous_obs, lerobot_features=self.lerobot_features):
