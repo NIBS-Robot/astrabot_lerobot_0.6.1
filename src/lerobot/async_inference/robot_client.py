@@ -32,8 +32,9 @@ python src/lerobot/async_inference/robot_client.py \
     --debug_visualize_queue_size=True
 ```
 
-With Real-Time Chunking (RTC) enabled — observations are streamed every tick and the server
-re-plans with RTC prefix guidance (requires an RTC-capable policy, e.g. pi0/pi05/smolvla):
+With Real-Time Chunking (RTC) enabled — the server re-plans with RTC prefix guidance for every
+observation it receives (observations are still sent at the regular `chunk_size_threshold`
+cadence; requires an RTC-capable policy, e.g. pi0/pi05/smolvla):
 ```shell
 python src/lerobot/async_inference/robot_client.py \
     --robot.type=so100_follower \
@@ -417,12 +418,10 @@ class RobotClient:
 
     def _ready_to_send_observation(self):
         """Flags when the client is ready to send an observation"""
-        # RTC mode: stream observations every control tick so the server can re-plan with fresh
-        # state (mirrors the local RTCInferenceEngine cadence). The server keeps only the latest
-        # observation and dedupes by timestep, so frequent sends are safe; RTC prefix guidance
-        # absorbs the latency of each re-plan.
-        if self.config.use_rtc:
-            return True
+        # RTC works with the standard chunk_size_threshold cadence: observations are sent once the
+        # queue is depleted below the threshold, and the server re-plans with RTC prefix guidance
+        # for each received observation. Raise `chunk_size_threshold` (closer to 1) to re-plan
+        # more often (more reactive, more network traffic).
         with self.action_queue_lock:
             return self.action_queue.qsize() / self.action_chunk_size <= self._chunk_size_threshold
 
