@@ -8,5 +8,15 @@
         "markdown",
         "latex",
         "plaintext"
+    ],
+    "python.autoComplete.extraPaths": [
+        "/opt/ros/astrabot",
+        "/opt/ros/astrabot/lib/python3.12/site-packages",
+        "/opt/ros/jazzy/lib/python3.12/site-packages"
+    ],
+    "python.analysis.extraPaths": [
+        "/opt/ros/astrabot",
+        "/opt/ros/astrabot/lib/python3.12/site-packages",
+        "/opt/ros/jazzy/lib/python3.12/site-packages"
     ]
 }
