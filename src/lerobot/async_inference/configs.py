@@ -140,11 +140,12 @@ class RobotClientConfig:
     fps: int = field(default=DEFAULT_FPS, metadata={"help": "Frames per second"})
 
     # Real-Time Chunking (RTC) configuration.
-    # When enabled, observations are streamed to the policy server every control tick and the server
-    # re-plans with RTC prefix guidance (see `lerobot.policies.rtc`). Requires a policy supporting RTC
-    # (pi0 / pi05 / smolvla / groot / evo1 / molmoact2); the server falls back to plain chunk prediction
-    # with a warning otherwise. NOTE: `chunk_size_threshold` and `aggregate_fn_name` are ignored in RTC
-    # mode (observations are sent every tick; overlapping actions are replaced, not averaged).
+    # When enabled, the server re-plans with RTC prefix guidance for every observation it receives
+    # (see `lerobot.policies.rtc`). Requires a policy supporting RTC (pi0 / pi05 / smolvla / groot /
+    # evo1 / molmoact2); the server falls back to plain chunk prediction with a warning otherwise.
+    # Observations are still sent at the regular `chunk_size_threshold` cadence — increase it
+    # (closer to 1) to re-plan more often. NOTE: `aggregate_fn_name` is ignored in RTC mode:
+    # overlapping actions are replaced (not averaged) since RTC already blends chunks via guidance.
     use_rtc: bool = field(default=False, metadata={"help": "Enable Real-Time Chunking on the policy server"})
     rtc_config: RTCConfig = field(
         default_factory=RTCConfig,
@@ -196,8 +197,8 @@ class RobotClientConfig:
         if self.use_rtc:
             if not self.rtc_config.enabled:
                 warnings.warn(
-                    "use_rtc=True but rtc_config.enabled=False — the server will re-plan every tick "
-                    "without RTC prefix guidance.",
+                    "use_rtc=True but rtc_config.enabled=False — the server will re-plan on every "
+                    "observation without RTC prefix guidance.",
                     stacklevel=2,
                 )
             if self.rtc_config.execution_horizon > self.actions_per_chunk:
